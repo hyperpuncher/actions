@@ -1,0 +1,30 @@
+name: check
+
+on:
+    pull_request:
+    push:
+        branches: [main]
+
+permissions:
+    contents: read
+
+concurrency:
+    group: check-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    check:
+        runs-on: ubuntu-slim
+        timeout-minutes: 10
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+            - name: install tools
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y --no-install-recommends shellcheck
+            - name: lint shell scripts
+              run: shellcheck release-notes/notes.sh release-notes/tests/run.sh
+            - name: test release-notes
+              run: bash release-notes/tests/run.sh

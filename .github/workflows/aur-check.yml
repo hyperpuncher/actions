@@ -1,0 +1,66 @@
+name: check AUR packages
+
+on:
+    workflow_call:
+        inputs:
+            pacman_packages:
+                description: Space-separated pacman packages to install in archlinux:base-devel.
+                required: true
+                type: string
+            odin_release:
+                description: Odin release tag for laytan/setup-odin.
+                required: false
+                type: string
+                default: dev-2026-12
+            build_stb:
+                description: Build Odin vendor/stb static libraries before testing.
+                required: false
+                type: boolean
+                default: false
+
+permissions:
+    contents: read
+
+jobs:
+    aur-check:
+        runs-on: ubuntu-26.04
+        container: archlinux:base-devel
+        timeout-minutes: 20
+        defaults:
+            run:
+                shell: bash
+        steps:
+            - name: install package tools and dependencies
+              env:
+                  PACMAN_PACKAGES: ${{ inputs.pacman_packages }}
+              run: |
+                  read -ra pkgs <<< "$PACMAN_PACKAGES"
+                  pacman -Syu --noconfirm --needed clang git just namcap desktop-file-utils zstd "${pkgs[@]}"
+
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+
+            - uses: laytan/setup-odin@v2
+              with:
+                  token: ${{ github.token }}
+                  release: ${{ inputs.odin_release }}
+
+            - name: install Odin
+              env:
+                  BUILD_STB: ${{ inputs.build_stb }}
+              run: |
+                  root=$(odin root)
+                  if [[ $BUILD_STB == true && ! -f $root/vendor/stb/lib/stb_image.a ]]; then
+                    bash "$root/vendor/stb/src/build_stb.sh" unix
+                  fi
+                  mv "${root%/}" /opt/odin
+                  chmod -R a+rX /opt/odin
+                  ln -s /opt/odin/odin /usr/local/bin/odin
+
+            - name: build and check AUR packages
+              run: |
+                  useradd --create-home builder
+                  chown -R builder:builder "$GITHUB_WORKSPACE"
+                  runuser -u builder -- just bundle
+                  runuser -u builder -- just test-packaging

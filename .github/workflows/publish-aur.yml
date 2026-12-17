@@ -1,0 +1,165 @@
+name: publish AUR packages
+
+on:
+    workflow_call:
+        inputs:
+            tag:
+                description: Release tag to publish (for example v1.0.0).
+                required: true
+                type: string
+            name:
+                description: Base package name (publishes <name>-bin and <name>-git).
+                required: true
+                type: string
+            bin_template:
+                description: Path to -bin PKGBUILD.in template. Defaults to packaging/aur/<name>-bin/PKGBUILD.in.
+                required: false
+                type: string
+                default: ""
+            git_pkgbuild:
+                description: Path to -git PKGBUILD. Defaults to packaging/aur/<name>-git/PKGBUILD.
+                required: false
+                type: string
+                default: ""
+            asset_x64:
+                description: Release asset filename for x86_64. Defaults to <name>-linux-x64.tar.zst.
+                required: false
+                type: string
+                default: ""
+            asset_arm64:
+                description: Release asset filename for aarch64. Defaults to <name>-linux-arm64.tar.zst.
+                required: false
+                type: string
+                default: ""
+            include_license:
+                description: Copy repository LICENSE into each AUR repo when present.
+                required: false
+                type: boolean
+                default: true
+        secrets:
+            AUR_KEY:
+                required: true
+
+permissions:
+    contents: read
+
+jobs:
+    publish:
+        runs-on: ubuntu-26.04
+        container: archlinux:base-devel
+        timeout-minutes: 15
+        defaults:
+            run:
+                shell: bash
+        env:
+            GH_TOKEN: ${{ github.token }}
+            RELEASE_TAG: ${{ inputs.tag }}
+            PKG_NAME: ${{ inputs.name }}
+            BIN_TEMPLATE: ${{ inputs.bin_template }}
+            GIT_PKGBUILD: ${{ inputs.git_pkgbuild }}
+            ASSET_X64: ${{ inputs.asset_x64 }}
+            ASSET_ARM64: ${{ inputs.asset_arm64 }}
+            INCLUDE_LICENSE: ${{ inputs.include_license }}
+        steps:
+            - name: install tools
+              run: pacman -Syu --noconfirm --needed git github-cli openssh
+
+            - uses: actions/checkout@v7
+              with:
+                  ref: ${{ inputs.tag }}
+                  persist-credentials: false
+
+            - name: prepare package recipes
+              run: |
+                  version="${RELEASE_TAG#v}"
+                  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+                    echo "expected a stable vX.Y.Z tag, got: $RELEASE_TAG" >&2
+                    exit 1
+                  }
+                  bin_template="${BIN_TEMPLATE:-packaging/aur/${PKG_NAME}-bin/PKGBUILD.in}"
+                  git_pkgbuild="${GIT_PKGBUILD:-packaging/aur/${PKG_NAME}-git/PKGBUILD}"
+                  asset_x64="${ASSET_X64:-${PKG_NAME}-linux-x64.tar.zst}"
+                  asset_arm64="${ASSET_ARM64:-${PKG_NAME}-linux-arm64.tar.zst}"
+
+                  gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
+                    --jq '.assets[] | "\(.name)\t\(.digest)"' > "$RUNNER_TEMP/assets.tsv"
+                  lookup() {
+                    awk -F'\t' -v name="$1" '$1 == name { sub(/^sha256:/, "", $2); print $2 }' "$RUNNER_TEMP/assets.tsv"
+                  }
+                  sha_x64=$(lookup "$asset_x64")
+                  sha_arm64=$(lookup "$asset_arm64")
+                  [[ $sha_x64 =~ ^[[:xdigit:]]{64}$ && $sha_arm64 =~ ^[[:xdigit:]]{64}$ ]] || {
+                    echo "missing or invalid release asset digests ($asset_x64, $asset_arm64)" >&2
+                    exit 1
+                  }
+                  sha_license=""
+                  if [[ -f LICENSE ]]; then
+                    sha_license=$(sha256sum LICENSE | cut -d' ' -f1)
+                  fi
+
+                  useradd --create-home builder
+                  mkdir -p "build/aur/${PKG_NAME}-bin" "build/aur/${PKG_NAME}-git"
+                  sed -e "s/@VERSION@/$version/g" \
+                    -e "s/@SHA256_X86_64@/$sha_x64/g" \
+                    -e "s/@SHA256_AARCH64@/$sha_arm64/g" \
+                    -e "s/@SHA256_LICENSE@/$sha_license/g" \
+                    "$bin_template" > "build/aur/${PKG_NAME}-bin/PKGBUILD"
+                  cp "$git_pkgbuild" "build/aur/${PKG_NAME}-git/PKGBUILD"
+                  chown -R builder:builder build/aur
+                  for package in "${PKG_NAME}-bin" "${PKG_NAME}-git"; do
+                    runuser -u builder -- makepkg --dir "build/aur/$package" --printsrcinfo > "build/aur/$package/.SRCINFO"
+                  done
+
+            - name: publish AUR packages
+              env:
+                  AUR_KEY: ${{ secrets.AUR_KEY }}
+              run: |
+                  umask 077
+                  test -n "$AUR_KEY"
+                  printf '%s\n' "$AUR_KEY" > "$RUNNER_TEMP/aur_key"
+                  printf '%s\n' 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$RUNNER_TEMP/aur_known_hosts"
+                  trap 'shred -u "$RUNNER_TEMP/aur_key"' EXIT
+                  export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/aur_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/aur_known_hosts"
+
+                  for package in "${PKG_NAME}-bin" "${PKG_NAME}-git"; do
+                    source="build/aur/$package"
+                    directory="$RUNNER_TEMP/$package"
+                    git -c init.defaultBranch=master clone --depth=1 --single-branch --no-tags "ssh://aur@aur.archlinux.org/$package.git" "$directory"
+                    version=$(awk '$1 == "pkgver" { print $3 }' "$source/.SRCINFO")
+                    if [[ -f $directory/.SRCINFO ]]; then
+                      current=$(awk '$1 == "pkgver" { print $3 }' "$directory/.SRCINFO")
+                      revision=$(awk '$1 == "pkgrel" { print $3 }' "$directory/.SRCINFO")
+                      # VCS packages need recipe changes, not release-only version bumps.
+                      if [[ $package == "${PKG_NAME}-git" ]]; then
+                        version=$current
+                        sed -i "s/^pkgver=.*/pkgver=$version/" "$source/PKGBUILD"
+                      fi
+                      if (( $(vercmp "$version" "$current") < 0 )); then
+                        echo "refusing to downgrade $package from $current to $version" >&2
+                        exit 1
+                      fi
+                      if [[ $version == "$current" ]]; then
+                        sed -i "s/^pkgrel=.*/pkgrel=$revision/" "$source/PKGBUILD"
+                        if ! cmp -s "$source/PKGBUILD" "$directory/PKGBUILD"; then
+                          sed -i "s/^pkgrel=.*/pkgrel=$((revision + 1))/" "$source/PKGBUILD"
+                        fi
+                        runuser -u builder -- makepkg --dir "$source" --printsrcinfo > "$source/.SRCINFO"
+                      fi
+                    fi
+                    cp "$source/PKGBUILD" "$source/.SRCINFO" "$directory/"
+                    files=(PKGBUILD .SRCINFO)
+                    if [[ $INCLUDE_LICENSE == true && -f LICENSE ]]; then
+                      cp LICENSE "$directory/"
+                      files+=(LICENSE)
+                    fi
+                    git -C "$directory" add "${files[@]}"
+                    if git -C "$directory" diff --cached --quiet; then
+                      echo "$package is current"
+                      continue
+                    fi
+                    git -C "$directory" diff --cached --check
+                    git -C "$directory" config user.name hyperpuncher
+                    git -C "$directory" config user.email hyperpuncher@users.noreply.github.com
+                    git -C "$directory" commit -m "chore: update $package for $RELEASE_TAG"
+                    git -C "$directory" push origin HEAD:master
+                  done

@@ -1,0 +1,108 @@
+name: publish Homebrew package
+
+on:
+    workflow_call:
+        inputs:
+            tag:
+                description: Release tag to publish (for example v1.0.0).
+                required: true
+                type: string
+            name:
+                description: Formula or cask name.
+                required: true
+                type: string
+            type:
+                description: Package type (formula or cask).
+                required: false
+                type: string
+                default: formula
+            template:
+                description: Path to .rb.in template. Defaults to packaging/homebrew/<name>.rb.in.
+                required: false
+                type: string
+                default: ""
+            assets:
+                description: Newline-separated PLACEHOLDER=asset-filename pairs.
+                required: true
+                type: string
+            tap:
+                description: Target Homebrew tap repository (owner/repo).
+                required: false
+                type: string
+                default: hyperpuncher/homebrew-tap
+        secrets:
+            GH_PAT:
+                required: true
+
+permissions:
+    contents: read
+
+jobs:
+    publish:
+        runs-on: ubuntu-slim
+        timeout-minutes: 10
+        env:
+            GH_TOKEN: ${{ github.token }}
+            RELEASE_TAG: ${{ inputs.tag }}
+            PKG_NAME: ${{ inputs.name }}
+            PKG_TYPE: ${{ inputs.type }}
+            TEMPLATE: ${{ inputs.template }}
+            ASSETS: ${{ inputs.assets }}
+            TAP: ${{ inputs.tap }}
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  ref: ${{ inputs.tag }}
+                  persist-credentials: false
+
+            - name: render template
+              run: |
+                  version="${RELEASE_TAG#v}"
+                  template="${TEMPLATE:-packaging/homebrew/${PKG_NAME}.rb.in}"
+                  gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
+                    --jq '.assets[] | "\(.name)\t\(.digest)"' > "$RUNNER_TEMP/assets.tsv"
+                  lookup() {
+                    awk -F'\t' -v name="$1" '$1 == name { sub(/^sha256:/, "", $2); print $2 }' "$RUNNER_TEMP/assets.tsv"
+                  }
+
+                  sed_args=(-e "s/@VERSION@/$version/g")
+                  while IFS= read -r line; do
+                    [[ -z $line ]] && continue
+                    key="${line%%=*}"
+                    file="${line#*=}"
+                    sha=$(lookup "$file")
+                    [[ $sha =~ ^[[:xdigit:]]{64}$ ]] || {
+                      echo "missing or invalid digest for $file" >&2
+                      exit 1
+                    }
+                    sed_args+=(-e "s/@${key}@/$sha/g")
+                  done <<< "$ASSETS"
+
+                  sed "${sed_args[@]}" "$template" > "$RUNNER_TEMP/${PKG_NAME}.rb"
+                  if grep -qE '@[A-Z0-9_]+@' "$RUNNER_TEMP/${PKG_NAME}.rb"; then
+                    echo "unreplaced placeholders remain in rendered Homebrew file" >&2
+                    exit 1
+                  fi
+
+            - name: publish to tap
+              env:
+                  GH_TOKEN: ${{ secrets.GH_PAT }}
+              run: |
+                  test -n "$GH_TOKEN"
+                  case "$PKG_TYPE" in
+                    formula) subdir="Formula" ;;
+                    cask) subdir="Casks" ;;
+                    *) echo "unsupported Homebrew type: $PKG_TYPE" >&2; exit 1 ;;
+                  esac
+                  gh auth setup-git --hostname github.com
+                  directory="$RUNNER_TEMP/homebrew-tap"
+                  git clone --depth=1 --single-branch --no-tags "https://github.com/${TAP}.git" "$directory"
+                  mkdir -p "$directory/$subdir"
+                  cp "$RUNNER_TEMP/${PKG_NAME}.rb" "$directory/$subdir/${PKG_NAME}.rb"
+                  git -C "$directory" config user.name hyperpuncher
+                  git -C "$directory" config user.email hyperpuncher@users.noreply.github.com
+                  git -C "$directory" add "$subdir/${PKG_NAME}.rb"
+                  if ! git -C "$directory" diff --cached --quiet; then
+                    git -C "$directory" commit -m "chore: update $PKG_NAME for $RELEASE_TAG"
+                    git -C "$directory" push
+                  fi

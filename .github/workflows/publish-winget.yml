@@ -1,0 +1,119 @@
+name: publish Winget manifests
+
+on:
+    workflow_call:
+        inputs:
+            tag:
+                description: Release tag to publish (for example v1.0.0).
+                required: true
+                type: string
+            id:
+                description: Winget PackageIdentifier (for example hyperpuncher.yoink).
+                required: true
+                type: string
+            templates_dir:
+                description: Directory containing *.in manifest templates.
+                required: false
+                type: string
+                default: packaging/winget
+            assets:
+                description: Newline-separated PLACEHOLDER=asset-filename pairs.
+                required: true
+                type: string
+            fork:
+                description: Fork of microsoft/winget-pkgs (owner/repo).
+                required: false
+                type: string
+                default: hyperpuncher/winget-pkgs
+        secrets:
+            WINGET_PAT:
+                required: true
+
+permissions:
+    contents: read
+
+jobs:
+    publish:
+        runs-on: ubuntu-slim
+        timeout-minutes: 10
+        env:
+            GH_TOKEN: ${{ github.token }}
+            RELEASE_TAG: ${{ inputs.tag }}
+            PKG_ID: ${{ inputs.id }}
+            TEMPLATES_DIR: ${{ inputs.templates_dir }}
+            ASSETS: ${{ inputs.assets }}
+            FORK: ${{ inputs.fork }}
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  ref: ${{ inputs.tag }}
+                  persist-credentials: false
+
+            - name: fetch release digests
+              run: |
+                  gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
+                    --jq '.assets[] | "\(.name)\t\(.digest)"' > "$RUNNER_TEMP/assets.tsv"
+
+            - name: publish winget manifest
+              env:
+                  GH_TOKEN: ${{ secrets.WINGET_PAT }}
+              run: |
+                  test -n "$GH_TOKEN"
+                  version="${RELEASE_TAG#v}"
+                  release_date=$(date -u +%Y-%m-%d)
+                  publisher="${PKG_ID%%.*}"
+                  pkg_path="${PKG_ID//./\/}"
+                  first_letter="${publisher:0:1}"
+                  first_letter="${first_letter,,}"
+                  manifest_rel="manifests/${first_letter}/${pkg_path}/${version}"
+                  fork_owner="${FORK%%/*}"
+                  branch="${PKG_ID#*.}-${version}"
+
+                  lookup() {
+                    awk -F'\t' -v name="$1" '$1 == name { sub(/^sha256:/, "", $2); print $2 }' "$RUNNER_TEMP/assets.tsv"
+                  }
+
+                  sed_args=(-e "s/@VERSION@/$version/g" -e "s/@RELEASE_DATE@/$release_date/g")
+                  while IFS= read -r line; do
+                    [[ -z $line ]] && continue
+                    key="${line%%=*}"
+                    file="${line#*=}"
+                    sha=$(lookup "$file")
+                    [[ $sha =~ ^[[:xdigit:]]{64}$ ]] || {
+                      echo "missing or invalid digest for $file" >&2
+                      exit 1
+                    }
+                    sed_args+=(-e "s/@${key}@/${sha^^}/g")
+                  done <<< "$ASSETS"
+
+                  gh auth setup-git --hostname github.com
+                  dir="$RUNNER_TEMP/winget-pkgs"
+                  git clone --depth=1 --filter=blob:none --sparse https://github.com/microsoft/winget-pkgs.git "$dir"
+                  git -C "$dir" remote set-url origin "https://github.com/${FORK}.git"
+                  git -C "$dir" checkout -B "$branch"
+                  dest="$dir/$manifest_rel"
+                  mkdir -p "$dest"
+                  for tmpl in "$TEMPLATES_DIR"/*.in; do
+                    out="$dest/$(basename "$tmpl" .in)"
+                    sed "${sed_args[@]}" "$tmpl" > "$out"
+                    if grep -qE '@[A-Z0-9_]+@' "$out"; then
+                      echo "unreplaced placeholders remain in $out" >&2
+                      exit 1
+                    fi
+                  done
+
+                  git -C "$dir" config user.name hyperpuncher
+                  git -C "$dir" config user.email hyperpuncher@users.noreply.github.com
+                  git -C "$dir" add --sparse "$manifest_rel"
+                  if ! git -C "$dir" diff --cached --quiet; then
+                    git -C "$dir" commit -m "New version: $PKG_ID version $version"
+                    git -C "$dir" push -f origin "$branch"
+                    open_prs=$(gh pr list --repo microsoft/winget-pkgs --head "${fork_owner}:${branch}" --json number --jq length)
+                    if [[ $open_prs == 0 ]]; then
+                      gh pr create \
+                        --repo microsoft/winget-pkgs \
+                        --head "${fork_owner}:${branch}" \
+                        --title "New version: $PKG_ID version $version" \
+                        --body "Automated release for $RELEASE_TAG"
+                    fi
+                  fi
