@@ -36,6 +36,11 @@ on:
                 required: false
                 type: boolean
                 default: true
+            install_file:
+                description: Optional path to a pacman .install script to include in both AUR repos.
+                required: false
+                type: string
+                default: ""
         secrets:
             AUR_KEY:
                 required: true
@@ -60,6 +65,7 @@ jobs:
             ASSET_X64: ${{ inputs.asset_x64 }}
             ASSET_ARM64: ${{ inputs.asset_arm64 }}
             INCLUDE_LICENSE: ${{ inputs.include_license }}
+            INSTALL_FILE: ${{ inputs.install_file }}
         steps:
             - name: install tools
               run: pacman -Syu --noconfirm --needed git github-cli openssh
@@ -105,6 +111,16 @@ jobs:
                     -e "s/@SHA256_LICENSE@/$sha_license/g" \
                     "$bin_template" > "build/aur/${PKG_NAME}-bin/PKGBUILD"
                   cp "$git_pkgbuild" "build/aur/${PKG_NAME}-git/PKGBUILD"
+                  if [[ -n $INSTALL_FILE ]]; then
+                    [[ -f $INSTALL_FILE ]] || {
+                      echo "install file not found: $INSTALL_FILE" >&2
+                      exit 1
+                    }
+                    install_name="${INSTALL_FILE##*/}"
+                    for package in "${PKG_NAME}-bin" "${PKG_NAME}-git"; do
+                      cp "$INSTALL_FILE" "build/aur/$package/$install_name"
+                    done
+                  fi
                   chown -R builder:builder build/aur
                   for package in "${PKG_NAME}-bin" "${PKG_NAME}-git"; do
                     runuser -u builder -- makepkg --dir "build/aur/$package" --printsrcinfo > "build/aur/$package/.SRCINFO"
@@ -121,6 +137,7 @@ jobs:
                   trap 'shred -u "$RUNNER_TEMP/aur_key"' EXIT
                   export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/aur_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/aur_known_hosts"
 
+                  install_name="${INSTALL_FILE##*/}"
                   for package in "${PKG_NAME}-bin" "${PKG_NAME}-git"; do
                     source="build/aur/$package"
                     directory="$RUNNER_TEMP/$package"
@@ -140,7 +157,7 @@ jobs:
                       fi
                       if [[ $version == "$current" ]]; then
                         sed -i "s/^pkgrel=.*/pkgrel=$revision/" "$source/PKGBUILD"
-                        if ! cmp -s "$source/PKGBUILD" "$directory/PKGBUILD"; then
+                        if ! cmp -s "$source/PKGBUILD" "$directory/PKGBUILD" || { [[ -n $install_name ]] && ! cmp -s "$source/$install_name" "$directory/$install_name"; }; then
                           sed -i "s/^pkgrel=.*/pkgrel=$((revision + 1))/" "$source/PKGBUILD"
                         fi
                         runuser -u builder -- makepkg --dir "$source" --printsrcinfo > "$source/.SRCINFO"
@@ -148,6 +165,10 @@ jobs:
                     fi
                     cp "$source/PKGBUILD" "$source/.SRCINFO" "$directory/"
                     files=(PKGBUILD .SRCINFO)
+                    if [[ -n $install_name ]]; then
+                      cp "$source/$install_name" "$directory/$install_name"
+                      files+=("$install_name")
+                    fi
                     if [[ $INCLUDE_LICENSE == true && -f LICENSE ]]; then
                       cp LICENSE "$directory/"
                       files+=(LICENSE)

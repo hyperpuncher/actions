@@ -5,8 +5,9 @@ on:
         inputs:
             pacman_packages:
                 description: Space-separated pacman packages to install in archlinux:base-devel.
-                required: true
+                required: false
                 type: string
+                default: ""
             odin_release:
                 description: Odin release tag for laytan/setup-odin.
                 required: false
